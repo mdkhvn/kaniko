@@ -672,7 +672,7 @@ func resetFileOwnershipIfNotMatching(path string, newUID, newGID uint32) error {
 	if !ok {
 		return fmt.Errorf("can't convert fs.FileInfo of %v to linux syscall.Stat_t", path)
 	}
-	if stat.Uid != newUID && stat.Gid != newGID {
+	if stat.Uid != newUID || stat.Gid != newGID {
 		err = os.Chown(path, int(newUID), int(newGID))
 		if err != nil {
 			return fmt.Errorf("reseting file ownership to root: %w", err)
@@ -1136,16 +1136,37 @@ func MkdirAllWithPermissions(path string, mode os.FileMode, uid, gid int64) erro
 			uint64(math.MaxUint32),
 		)
 	}
-	if err := os.Chown(path, int(uid), int(gid)); err != nil {
+	if err := chownIfNotMatching(path, uid, gid); err != nil {
 		return err
 	}
 	for _, dir := range parents {
-		err = os.Chown(dir, int(uid), int(gid))
-		if err != nil {
+		if err := chownIfNotMatching(dir, uid, gid); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// chownIfNotMatching chowns path to uid/gid, skipping the syscall when the
+// caller asked not to change ownership or when path is already owned by
+// uid/gid. Skipping a no-op chown isn't just an optimization: on container
+// platforms that assign arbitrary non-root UIDs without CAP_CHOWN (e.g.
+// OpenShift's restricted-v2 SCC), chown is rejected with "operation not
+// permitted" even when it would change nothing — e.g. when a directory was
+// just created by the current process and is already owned by it.
+func chownIfNotMatching(path string, uid, gid int64) error {
+	if uid == DoNotChangeUID && gid == DoNotChangeGID {
+		return nil
+	}
+	if fi, err := os.Lstat(path); err == nil {
+		if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+			if int64(st.Uid) == uid && int64(st.Gid) == gid {
+				logrus.Tracef("Skipping chown of %s, ownership already matches %d:%d", path, uid, gid)
+				return nil
+			}
+		}
+	}
+	return os.Chown(path, int(uid), int(gid))
 }
 
 func setFilePermissions(path string, mode os.FileMode, uid, gid int) error {

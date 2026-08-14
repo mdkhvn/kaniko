@@ -26,6 +26,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1997,4 +1998,73 @@ func Test_setFileTimes(t *testing.T) {
 			}
 		})
 	}
+}
+
+func Test_MkdirAllWithPermissions_SkipsNoOpChown(t *testing.T) {
+	// Regression test for https://github.com/GoogleContainerTools/kaniko/issues/2122:
+	// MkdirAllWithPermissions must not call chown when the directory is already
+	// owned by the requested uid/gid. On platforms running with an arbitrary
+	// non-root UID and without CAP_CHOWN (e.g. OpenShift restricted-v2 SCC),
+	// the no-op chown fails with "operation not permitted" and kills the build.
+
+	t.Run("chown skipped when ownership already matches", func(t *testing.T) {
+		if os.Getuid() == 0 {
+			t.Skip("running as root, cannot reproduce EPERM from redundant chown")
+		}
+		// Directory already exists and is owned by the current uid/gid. A chown
+		// to the *same* uid/gid would be a no-op, but without CAP_CHOWN it fails
+		// with EPERM. Post-fix this must succeed.
+		target := t.TempDir()
+		st, err := os.Lstat(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stat := st.Sys().(*syscall.Stat_t)
+		if err := MkdirAllWithPermissions(target, 0o755, int64(stat.Uid), int64(stat.Gid)); err != nil {
+			t.Errorf("MkdirAllWithPermissions with matching ownership returned error: %v", err)
+		}
+	})
+
+	t.Run("chown skipped for DoNotChange sentinel", func(t *testing.T) {
+		target := filepath.Join(t.TempDir(), "newdir")
+		if err := MkdirAllWithPermissions(target, 0o755, DoNotChangeUID, DoNotChangeGID); err != nil {
+			t.Errorf("MkdirAllWithPermissions with DoNotChange sentinels returned error: %v", err)
+		}
+	})
+
+	t.Run("mismatched ownership still chowns and errors without privileges", func(t *testing.T) {
+		if os.Getuid() == 0 {
+			t.Skip("running as root, chown would succeed")
+		}
+		target := filepath.Join(t.TempDir(), "newdir")
+		bogusUID := int64(os.Getuid()) + 1000
+		bogusGID := int64(os.Getgid()) + 1000
+		err := MkdirAllWithPermissions(target, 0o755, bogusUID, bogusGID)
+		if err == nil {
+			t.Error("expected chown to fail for mismatched ownership as non-root, got nil")
+		}
+	})
+
+	t.Run("full MkdirAllWithPermissions is EPERM-safe for self-owned dirs", func(t *testing.T) {
+		if os.Getuid() == 0 {
+			t.Skip("running as root, cannot reproduce EPERM")
+		}
+		target := filepath.Join(t.TempDir(), "a", "b")
+		// Directory doesn't exist yet; it will be created owned by the current
+		// uid/gid. Passing 0:0 (root) must fail pre-fix and post-fix; passing
+		// the current uid/gid must succeed post-fix and fail pre-fix. We assert
+		// the post-fix behavior: no error for self-ownership.
+		err := MkdirAllWithPermissions(target, 0o755, int64(os.Getuid()), int64(os.Getgid()))
+		if err != nil {
+			t.Errorf("MkdirAllWithPermissions with self-ownership returned error: %v", err)
+		}
+		fi, err := os.Lstat(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stat := fi.Sys().(*syscall.Stat_t)
+		if int(stat.Uid) != os.Getuid() || int(stat.Gid) != os.Getgid() {
+			t.Errorf("expected ownership %d:%d, got %d:%d", os.Getuid(), os.Getgid(), stat.Uid, stat.Gid)
+		}
+	})
 }
